@@ -1,0 +1,20 @@
+{
+  "name": "Laser Tag Web",
+  "short_name": "LaserTag",
+  "description": "لعبة ليزر تاغ جماعية خفيفة تعمل مباشرة من كاميرا الجوال داخل المتصفح",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#090d12",
+  "theme_color": "#090d12",
+  "lang": "ar",
+  "dir": "rtl",
+  "icons": [
+    {
+      "src": "./assets/icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
