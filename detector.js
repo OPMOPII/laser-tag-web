@@ -1,15 +1,14 @@
 /**
- * Pluggable target detection module.
- * Normalized target format (ready for V3 team colors / QR / ArUco):
- * {
- *   id: string,
- *   kind: 'training' | 'person' | 'motion' | 'qr',
- *   label: string,
- *   confidence: number, // 0..1
- *   box: { x: number, y: number, w: number, h: number }, // normalized 0..1
- *   center: { x: number, y: number }, // normalized 0..1
- *   teamColor: string | null
- * }
+ * Real Person, Motion & Room-Member Detector.
+ *
+ * Strategy (no ARCore needed, tuned for mid-range phones like Galaxy A16 4G):
+ * 1. Primary (`ai`): MediaPipe Tasks Vision ObjectDetector (`efficientdet_lite0`,
+ *    categoryAllowlist: ['person']) running throttled (~5-6 Hz) on live video.
+ * 2. Smart fallback (`motion`): Ultra-lightweight frame-difference silhouette/motion
+ *    detector on a tiny 96x72 buffer while AI loads or when offline.
+ * 3. For every detected person box, samples the chest/torso HSV color to check
+ *    if they match a registered player's Signal Vest color inside the current room.
+ * 4. Tracks movement velocity across frames to detect moving targets (`MOVING`).
  */
 
 const MEDIAPIPE_BUNDLE_URL =
@@ -19,81 +18,120 @@ const MEDIAPIPE_WASM_URL =
 const EFFICIENTDET_MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite';
 
+export const SIGNAL_COLORS = {
+  red: { id: 'red', label: 'أحمر', hex: '#ff2e54' },
+  blue: { id: 'blue', label: 'أزرق', hex: '#00a8ff' },
+  green: { id: 'green', label: 'أخضر', hex: '#22c55e' },
+  yellow: { id: 'yellow', label: 'أصفر', hex: '#ffbe0b' }
+};
+
+function rgbToHsv(r, g, b) {
+  r /= 255;
+  g /= 255;
+  b /= 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const d = max - min;
+  const v = max;
+  const s = max === 0 ? 0 : d / max;
+  let h = 0;
+
+  if (d !== 0) {
+    switch (max) {
+      case r: h = ((g - b) / d + (g < b ? 6 : 0)) / 6; break;
+      case g: h = ((b - r) / d + 2) / 6; break;
+      case b: h = ((r - g) / d + 4) / 6; break;
+    }
+  }
+  return [h * 360, s, v];
+}
+
+function classifyHue(h, s, v) {
+  if (s < 0.34 || v < 0.24) return null;
+  if (h <= 20 || h >= 338) return 'red';
+  if (h >= 38 && h <= 72) return 'yellow';
+  if (h >= 82 && h <= 165) return 'green';
+  if (h >= 188 && h <= 255) return 'blue';
+  return null;
+}
+
 export class TargetDetector {
   constructor() {
-    this.mode = 'training'; // 'training' | 'lite' | 'ai'
-    this.sensitivity = 0.55; // 0.1 .. 1.0
-    this.statusText = 'وضع التدريب جاهز';
+    this.mode = 'ai'; // 'ai' | 'motion' | 'training'
+    this.sensitivity = 0.6;
+    this.requireRoomColor = true;
+    this.statusText = 'جاري تجهيز كاشف الأشخاص...';
+    this.isAiActive = false;
 
-    // Offscreen tiny buffer for lightweight motion/contrast analysis
-    this.probeCanvas = document.createElement('canvas');
-    this.probeCanvas.width = 96;
-    this.probeCanvas.height = 72;
-    this.probeCtx = this.probeCanvas.getContext('2d', { willReadFrequently: true });
-    this.prevFrameData = null;
+    // Tiny buffers for low CPU / battery usage
+    this.sampleCanvas = document.createElement('canvas');
+    this.sampleCanvas.width = 160;
+    this.sampleCanvas.height = 120;
+    this.sampleCtx = this.sampleCanvas.getContext('2d', { willReadFrequently: true });
 
-    // Optional MediaPipe AI detector
+    this.motionCanvas = document.createElement('canvas');
+    this.motionCanvas.width = 96;
+    this.motionCanvas.height = 72;
+    this.motionCtx = this.motionCanvas.getContext('2d', { willReadFrequently: true });
+    this.prevMotionFrame = null;
+
     this.aiDetector = null;
     this.aiLoading = false;
     this.aiFailed = false;
     this.lastInferenceAt = 0;
 
+    this.prevCenters = [];
     this.targets = [];
-    this.trainingTargets = [this.createTrainingTarget(1), this.createTrainingTarget(2)];
+    this.trainingBots = [];
   }
 
-  createTrainingTarget(index) {
-    const angle = Math.random() * Math.PI * 2;
-    return {
-      id: `bot-${index}`,
-      x: 0.25 + Math.random() * 0.5,
-      y: 0.28 + Math.random() * 0.34,
-      vx: Math.cos(angle) * (0.11 + Math.random() * 0.08),
-      vy: Math.sin(angle) * (0.07 + Math.random() * 0.06),
-      radius: index === 1 ? 0.095 : 0.078,
-      pulse: Math.random() * Math.PI * 2,
-      respawnTimer: 0,
-      label: index === 1 ? 'DRONE-01' : 'DRONE-02'
-    };
-  }
-
-  async setMode(mode) {
+  setMode(mode) {
     this.mode = mode;
     this.targets = [];
-    this.prevFrameData = null;
+    this.prevMotionFrame = null;
+    this.prevCenters = [];
 
     if (mode === 'training') {
-      this.statusText = 'وضع التدريب: أهداف متحركة';
-      return;
+      this.isAiActive = false;
+      this.statusText = 'وضع التدريب الاختياري';
+      if (this.trainingBots.length === 0) {
+        this.trainingBots = [this.makeBot(1), this.makeBot(2)];
+      }
+      return Promise.resolve();
     }
 
-    if (mode === 'lite') {
-      this.statusText = 'كشف خفيف (بطارية ممتازة)';
-      return;
+    if (mode === 'motion') {
+      this.isAiActive = false;
+      this.statusText = 'كشف الحركة الخفيف نشط';
+      return Promise.resolve();
     }
 
-    if (mode === 'ai') {
-      if (this.aiDetector) {
-        this.statusText = 'MediaPipe: كشف الأشخاص نشط';
-        return;
-      }
-      if (this.aiFailed) {
-        this.mode = 'lite';
-        this.statusText = 'تعذر تحميل AI — يعمل بالكشف الخفيف';
-        return;
-      }
-      await this.loadMediaPipe();
+    // Primary: AI Person Detection
+    if (this.aiDetector) {
+      this.isAiActive = true;
+      this.statusText = 'AI: كشف الأشخاص والألوان نشط';
+      return Promise.resolve();
     }
+    if (this.aiFailed) {
+      this.isAiActive = false;
+      this.statusText = 'كشف الحركة نشط (تعذر تحميل AI)';
+      return Promise.resolve();
+    }
+    return this.loadMediaPipe();
   }
 
   setSensitivity(value) {
-    this.sensitivity = Math.min(1, Math.max(0.1, Number(value) || 0.55));
+    this.sensitivity = Math.min(1, Math.max(0.15, Number(value) || 0.6));
+  }
+
+  setRequireRoomColor(enabled) {
+    this.requireRoomColor = Boolean(enabled);
   }
 
   async loadMediaPipe() {
     if (this.aiLoading) return;
     this.aiLoading = true;
-    this.statusText = 'جاري تحميل نموذج كشف الأشخاص...';
+    this.statusText = 'تحميل نموذج كشف الأشخاص...';
 
     try {
       const vision = await import(/* @vite-ignore */ MEDIAPIPE_BUNDLE_URL);
@@ -103,145 +141,216 @@ export class TargetDetector {
           modelAssetPath: EFFICIENTDET_MODEL_URL,
           delegate: 'CPU'
         },
-        scoreThreshold: 0.35,
-        maxResults: 4,
+        scoreThreshold: 0.34,
+        maxResults: 6,
         categoryAllowlist: ['person'],
         runningMode: 'VIDEO'
       });
-      this.statusText = 'MediaPipe: كشف الأشخاص نشط';
+      this.isAiActive = true;
+      this.statusText = 'AI: كشف الأشخاص والألوان نشط';
     } catch {
       this.aiFailed = true;
-      this.mode = 'lite';
-      this.statusText = 'تعذر تحميل AI — تم التحويل للكشف الخفيف';
+      this.isAiActive = false;
+      this.statusText = 'كشف الحركة نشط (لا يوجد اتصال بالنموذج)';
     } finally {
       this.aiLoading = false;
     }
   }
 
-  update(dt, nowMs, videoElement, hasLiveCamera) {
+  makeBot(idx) {
+    const a = Math.random() * Math.PI * 2;
+    return {
+      id: `bot-${idx}`,
+      x: 0.25 + Math.random() * 0.5,
+      y: 0.32 + Math.random() * 0.28,
+      vx: Math.cos(a) * 0.14,
+      vy: Math.sin(a) * 0.08,
+      respawn: 0,
+      signalColor: idx === 1 ? 'red' : 'blue'
+    };
+  }
+
+  update(dt, nowMs, videoElement, hasLiveCamera, roomPlayers, localPlayerId) {
     if (this.mode === 'training') {
-      this.updateTrainingTargets(dt);
+      this.updateTraining(dt, roomPlayers);
       return this.targets;
     }
 
     if (!hasLiveCamera) {
-      // Fall back visually to training targets when camera isn't available
-      this.updateTrainingTargets(dt);
-      this.statusText = 'لا توجد كاميرا — أهداف تدريب بديلة';
+      this.targets = [];
+      this.statusText = 'شغّل الكاميرا لبدء كشف الأشخاص';
       return this.targets;
     }
 
     if (this.mode === 'ai' && this.aiDetector) {
-      if (nowMs - this.lastInferenceAt >= 200) {
+      if (nowMs - this.lastInferenceAt >= 180) {
         this.lastInferenceAt = nowMs;
-        this.runAiDetection(nowMs, videoElement);
+        this.runAiPersonDetection(nowMs, videoElement, roomPlayers, localPlayerId);
       }
       return this.targets;
     }
 
-    // Default lightweight detection (throttled ~12 Hz for low heat/battery)
-    if (nowMs - this.lastInferenceAt >= 85) {
+    // While AI is loading or in 'motion' mode, run lightweight motion detection
+    if (nowMs - this.lastInferenceAt >= 90) {
       this.lastInferenceAt = nowMs;
-      this.runLiteDetection(videoElement);
+      this.runMotionDetection(videoElement, roomPlayers, localPlayerId);
     }
     return this.targets;
   }
 
-  updateTrainingTargets(dt) {
-    const out = [];
-    for (const bot of this.trainingTargets) {
-      if (bot.respawnTimer > 0) {
-        bot.respawnTimer -= dt;
-        if (bot.respawnTimer <= 0) {
-          bot.x = 0.2 + Math.random() * 0.6;
-          bot.y = 0.25 + Math.random() * 0.38;
-          const angle = Math.random() * Math.PI * 2;
-          bot.vx = Math.cos(angle) * (0.12 + Math.random() * 0.09);
-          bot.vy = Math.sin(angle) * (0.08 + Math.random() * 0.06);
-        }
-        continue;
+  sampleTorsoColor(videoElement, box) {
+    const w = this.sampleCanvas.width;
+    const h = this.sampleCanvas.height;
+    this.sampleCtx.drawImage(videoElement, 0, 0, w, h);
+
+    // Sample the chest/torso zone inside the person bounding box
+    const x0 = Math.max(0, Math.floor((box.x + box.w * 0.24) * w));
+    const x1 = Math.min(w, Math.ceil((box.x + box.w * 0.76) * w));
+    const y0 = Math.max(0, Math.floor((box.y + box.h * 0.24) * h));
+    const y1 = Math.min(h, Math.ceil((box.y + box.h * 0.68) * h));
+
+    if (x1 - x0 < 2 || y1 - y0 < 2) return { color: null, ratio: 0 };
+
+    const data = this.sampleCtx.getImageData(x0, y0, x1 - x0, y1 - y0).data;
+    const counts = { red: 0, blue: 0, green: 0, yellow: 0 };
+    let total = 0;
+
+    for (let i = 0; i < data.length; i += 8) {
+      total++;
+      const [hue, sat, val] = rgbToHsv(data[i], data[i + 1], data[i + 2]);
+      const bucket = classifyHue(hue, sat, val);
+      if (bucket) counts[bucket]++;
+    }
+
+    let bestColor = null;
+    let bestCount = 0;
+    for (const [key, count] of Object.entries(counts)) {
+      if (count > bestCount) {
+        bestCount = count;
+        bestColor = key;
       }
-
-      bot.x += bot.vx * dt;
-      bot.y += bot.vy * dt;
-      bot.pulse += dt * 4;
-
-      if (bot.x < 0.16 || bot.x > 0.84) bot.vx *= -1;
-      if (bot.y < 0.22 || bot.y > 0.68) bot.vy *= -1;
-      bot.x = Math.min(0.84, Math.max(0.16, bot.x));
-      bot.y = Math.min(0.68, Math.max(0.22, bot.y));
-
-      const w = bot.radius * 1.5;
-      const h = bot.radius * 1.9;
-      out.push({
-        id: bot.id,
-        kind: 'training',
-        label: bot.label,
-        confidence: 0.99,
-        box: { x: bot.x - w / 2, y: bot.y - h / 2, w, h },
-        center: { x: bot.x, y: bot.y },
-        teamColor: '#ff3b5c',
-        pulse: bot.pulse
-      });
     }
-    this.targets = out;
+
+    const ratio = total > 0 ? bestCount / total : 0;
+    return ratio >= 0.08 ? { color: bestColor, ratio } : { color: null, ratio };
   }
 
-  markTargetHit(targetId) {
-    if (this.mode !== 'training' && this.targets.some((t) => t.kind !== 'training')) {
-      return;
+  computeMotionFlag(cx, cy) {
+    let minDist = Infinity;
+    for (const prev of this.prevCenters) {
+      const d = Math.hypot(cx - prev.x, cy - prev.y);
+      if (d < minDist) minDist = d;
     }
-    const bot = this.trainingTargets.find((b) => b.id === targetId);
-    if (bot) {
-      bot.respawnTimer = 0.85;
-    }
+    return minDist !== Infinity && minDist > 0.025 && minDist < 0.28;
   }
 
-  runAiDetection(nowMs, videoElement) {
+  matchRoomPlayer(detectedColor, roomPlayers, localPlayerId) {
+    const enemies = roomPlayers.filter((p) => p.id !== localPlayerId);
+
+    // If no other players are in the room (solo camera test), any person can be tagged.
+    if (enemies.length === 0) {
+      return {
+        isRoomPlayer: true,
+        matchedPlayer: null,
+        label: detectedColor ? `TARGET (${SIGNAL_COLORS[detectedColor]?.label || detectedColor})` : 'PERSON',
+        hex: SIGNAL_COLORS[detectedColor]?.hex || '#ff2e54'
+      };
+    }
+
+    if (detectedColor) {
+      const exact = enemies.find((p) => p.color === detectedColor);
+      if (exact) {
+        return {
+          isRoomPlayer: true,
+          matchedPlayer: exact,
+          label: exact.name,
+          hex: SIGNAL_COLORS[exact.color]?.hex || '#ff2e54'
+        };
+      }
+    }
+
+    if (!this.requireRoomColor) {
+      return {
+        isRoomPlayer: true,
+        matchedPlayer: enemies[0] || null,
+        label: 'PLAYER',
+        hex: '#ff2e54'
+      };
+    }
+
+    return {
+      isRoomPlayer: false,
+      matchedPlayer: null,
+      label: 'غير مسجل بالغرفة',
+      hex: '#7c8a9b'
+    };
+  }
+
+  runAiPersonDetection(nowMs, videoElement, roomPlayers, localPlayerId) {
     try {
       const result = this.aiDetector.detectForVideo(videoElement, nowMs);
       const vw = videoElement.videoWidth || 1;
       const vh = videoElement.videoHeight || 1;
+      const minScore = 0.56 - this.sensitivity * 0.22;
 
-      this.targets = (result.detections || [])
-        .filter((d) => d.categories && d.categories[0] && d.categories[0].score >= 0.48 - this.sensitivity * 0.22)
-        .map((d, idx) => {
-          const bb = d.boundingBox;
-          const x = bb.originX / vw;
-          const y = bb.originY / vh;
-          const w = bb.width / vw;
-          const h = bb.height / vh;
-          return {
-            id: `person-${idx}`,
-            kind: 'person',
-            label: 'PLAYER',
-            confidence: d.categories[0].score,
-            box: { x, y, w, h },
-            center: { x: x + w / 2, y: y + h / 2 },
-            teamColor: null // V3 hook: sample torso shirt color or QR badge inside box
-          };
-        });
+      const detections = (result.detections || []).filter(
+        (d) => d.categories && d.categories[0] && d.categories[0].score >= minScore
+      );
+
+      const nextCenters = [];
+      this.targets = detections.map((d, idx) => {
+        const bb = d.boundingBox;
+        const box = {
+          x: Math.max(0, bb.originX / vw),
+          y: Math.max(0, bb.originY / vh),
+          w: Math.min(1, bb.width / vw),
+          h: Math.min(1, bb.height / vh)
+        };
+        const cx = box.x + box.w / 2;
+        const cy = box.y + box.h / 2;
+        nextCenters.push({ x: cx, y: cy });
+
+        const moving = this.computeMotionFlag(cx, cy);
+        const torso = this.sampleTorsoColor(videoElement, box);
+        const match = this.matchRoomPlayer(torso.color, roomPlayers, localPlayerId);
+
+        return {
+          id: `person-${idx}`,
+          kind: 'person',
+          confidence: d.categories[0].score,
+          box,
+          center: { x: cx, y: cy },
+          moving,
+          detectedColor: torso.color,
+          isRoomPlayer: match.isRoomPlayer,
+          matchedPlayer: match.matchedPlayer,
+          label: match.label,
+          hex: match.hex
+        };
+      });
+
+      this.prevCenters = nextCenters;
     } catch {
-      this.mode = 'lite';
-      this.statusText = 'تحويل تلقائي للكشف الخفيف';
+      this.isAiActive = false;
+      this.mode = 'motion';
+      this.statusText = 'تحويل تلقائي لكشف الحركة';
     }
   }
 
-  runLiteDetection(videoElement) {
-    const w = this.probeCanvas.width;
-    const h = this.probeCanvas.height;
-    this.probeCtx.drawImage(videoElement, 0, 0, w, h);
-    const frame = this.probeCtx.getImageData(0, 0, w, h).data;
+  runMotionDetection(videoElement, roomPlayers, localPlayerId) {
+    const w = this.motionCanvas.width;
+    const h = this.motionCanvas.height;
+    this.motionCtx.drawImage(videoElement, 0, 0, w, h);
+    const frame = this.motionCtx.getImageData(0, 0, w, h).data;
 
-    if (!this.prevFrameData) {
-      this.prevFrameData = new Uint8ClampedArray(frame);
+    if (!this.prevMotionFrame) {
+      this.prevMotionFrame = new Uint8ClampedArray(frame);
       this.targets = [];
       return;
     }
 
-    // Measure motion inside a central targeting grid and pick strongest moving blob.
-    const threshold = 42 - this.sensitivity * 22; // Lower threshold when sensitivity is higher
-    let activeCount = 0;
+    const diffThreshold = (40 - this.sensitivity * 22) * 3;
+    let count = 0;
     let sumX = 0;
     let sumY = 0;
     let minX = w;
@@ -249,16 +358,15 @@ export class TargetDetector {
     let minY = h;
     let maxY = 0;
 
-    for (let y = 10; y < h - 10; y += 2) {
-      for (let x = 12; x < w - 12; x += 2) {
+    for (let y = 8; y < h - 8; y += 2) {
+      for (let x = 8; x < w - 8; x += 2) {
         const i = (y * w + x) * 4;
         const diff =
-          Math.abs(frame[i] - this.prevFrameData[i]) +
-          Math.abs(frame[i + 1] - this.prevFrameData[i + 1]) +
-          Math.abs(frame[i + 2] - this.prevFrameData[i + 2]);
-
-        if (diff > threshold * 3) {
-          activeCount++;
+          Math.abs(frame[i] - this.prevMotionFrame[i]) +
+          Math.abs(frame[i + 1] - this.prevMotionFrame[i + 1]) +
+          Math.abs(frame[i + 2] - this.prevMotionFrame[i + 2]);
+        if (diff > diffThreshold) {
+          count++;
           sumX += x;
           sumY += y;
           if (x < minX) minX = x;
@@ -269,25 +377,36 @@ export class TargetDetector {
       }
     }
 
-    this.prevFrameData.set(frame);
+    this.prevMotionFrame.set(frame);
 
-    const minPixels = Math.max(12, Math.round(42 - this.sensitivity * 26));
-    if (activeCount >= minPixels) {
-      const cx = sumX / activeCount / w;
-      const cy = sumY / activeCount / h;
-      const bw = Math.min(0.42, Math.max(0.14, (maxX - minX) / w));
-      const bh = Math.min(0.55, Math.max(0.22, (maxY - minY) / h));
-      const confidence = Math.min(0.95, activeCount / (minPixels * 4));
+    const minPixels = Math.max(10, Math.round(34 - this.sensitivity * 20));
+    if (count >= minPixels) {
+      const cx = sumX / count / w;
+      const cy = sumY / count / h;
+      const bw = Math.min(0.46, Math.max(0.18, (maxX - minX) / w));
+      const bh = Math.min(0.68, Math.max(0.28, (maxY - minY) / h));
+      const box = {
+        x: Math.max(0, cx - bw / 2),
+        y: Math.max(0, cy - bh / 2),
+        w: bw,
+        h: bh
+      };
+      const torso = this.sampleTorsoColor(videoElement, box);
+      const match = this.matchRoomPlayer(torso.color, roomPlayers, localPlayerId);
 
       this.targets = [
         {
-          id: 'motion-1',
+          id: 'motion-0',
           kind: 'motion',
-          label: 'TARGET',
-          confidence,
-          box: { x: cx - bw / 2, y: cy - bh / 2, w: bw, h: bh },
+          confidence: Math.min(0.95, count / (minPixels * 3.5)),
+          box,
           center: { x: cx, y: cy },
-          teamColor: null
+          moving: true,
+          detectedColor: torso.color,
+          isRoomPlayer: match.isRoomPlayer,
+          matchedPlayer: match.matchedPlayer,
+          label: match.label,
+          hex: match.hex
         }
       ];
     } else {
@@ -295,30 +414,68 @@ export class TargetDetector {
     }
   }
 
+  updateTraining(dt, roomPlayers) {
+    const out = [];
+    for (const bot of this.trainingBots) {
+      if (bot.respawn > 0) {
+        bot.respawn -= dt;
+        if (bot.respawn <= 0) {
+          bot.x = 0.22 + Math.random() * 0.56;
+          bot.y = 0.28 + Math.random() * 0.34;
+        }
+        continue;
+      }
+      bot.x += bot.vx * dt;
+      bot.y += bot.vy * dt;
+      if (bot.x < 0.16 || bot.x > 0.84) bot.vx *= -1;
+      if (bot.y < 0.22 || bot.y > 0.66) bot.vy *= -1;
+      const w = 0.18;
+      const h = 0.28;
+      out.push({
+        id: bot.id,
+        kind: 'training',
+        confidence: 0.99,
+        box: { x: bot.x - w / 2, y: bot.y - h / 2, w, h },
+        center: { x: bot.x, y: bot.y },
+        moving: true,
+        detectedColor: bot.signalColor,
+        isRoomPlayer: true,
+        matchedPlayer: roomPlayers[1] || null,
+        label: bot.id === 'bot-1' ? 'BOT-01' : 'BOT-02',
+        hex: SIGNAL_COLORS[bot.signalColor].hex
+      });
+    }
+    this.targets = out;
+  }
+
+  markHit(targetId) {
+    if (this.mode !== 'training') return;
+    const bot = this.trainingBots.find((b) => b.id === targetId);
+    if (bot) bot.respawn = 0.75;
+  }
+
   /**
-   * Returns the best target currently overlapping the center reticle.
+   * Returns the target under the center crosshair along with the body hit zone.
    */
-  getLockedTarget() {
+  getCrosshairTarget() {
     const aimX = 0.5;
     const aimY = 0.5;
-    const pad = 0.04 + this.sensitivity * 0.045;
+    const pad = 0.025 + this.sensitivity * 0.035;
 
     let best = null;
     let bestDist = Infinity;
 
     for (const target of this.targets) {
       const { x, y, w, h } = target.box;
-      const inside =
-        aimX >= x - pad && aimX <= x + w + pad && aimY >= y - pad && aimY <= y + h + pad;
-
-      if (!inside) continue;
-
-      const dx = target.center.x - aimX;
-      const dy = target.center.y - aimY;
-      const dist = Math.hypot(dx, dy);
+      if (aimX < x - pad || aimX > x + w + pad || aimY < y - pad || aimY > y + h + pad) {
+        continue;
+      }
+      const dist = Math.hypot(target.center.x - aimX, target.center.y - aimY);
       if (dist < bestDist) {
         bestDist = dist;
-        best = target;
+        const relY = (aimY - y) / Math.max(0.01, h);
+        const zone = relY < 0.28 ? 'head' : relY > 0.74 ? 'low' : 'torso';
+        best = { target, zone };
       }
     }
 

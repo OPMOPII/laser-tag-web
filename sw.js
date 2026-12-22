@@ -1,4 +1,4 @@
-const CACHE_NAME = 'laser-tag-web-v1';
+const CACHE_NAME = 'laser-tag-web-v2';
 const ASSETS = [
   './',
   './index.html',

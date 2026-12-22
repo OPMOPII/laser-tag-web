@@ -1,11 +1,16 @@
 export const GAME_CONFIG = {
   maxHp: 100,
   maxAmmo: 12,
-  reloadMs: 1100,
+  reloadMs: 1050,
   fireCooldownMs: 170,
-  roundDurationSec: 90,
-  hitScore: 100,
-  hitDamage: 25
+  defaultRoundSec: 90,
+  scoreHead: 150,
+  scoreTorso: 100,
+  scoreLow: 70,
+  bonusMoving: 50,
+  damageHead: 40,
+  damageTorso: 25,
+  damageLow: 15
 };
 
 export function createPlayerId() {
@@ -24,44 +29,62 @@ export function generateRoomCode(length = 4) {
 export class GameState {
   constructor() {
     this.playerId = createPlayerId();
-    this.playerName = 'Player';
+    this.playerName = 'لاعب 1';
+    this.playerColor = 'red'; // 'red' | 'blue' | 'green' | 'yellow'
     this.roomCode = '';
-    this.team = 'free'; // V3 hook: 'red' | 'blue' | 'free'
-    this.detectionMode = 'training';
-    this.phase = 'menu'; // 'menu' | 'playing' | 'ended'
+    this.isHost = false;
+    this.roundDurationSec = GAME_CONFIG.defaultRoundSec;
+    this.detectionMode = 'ai';
+    this.phase = 'menu'; // 'menu' | 'lobby' | 'playing' | 'ended'
 
     this.hp = GAME_CONFIG.maxHp;
     this.ammo = GAME_CONFIG.maxAmmo;
     this.score = 0;
-    this.shots = 0;
     this.hits = 0;
+    this.shots = 0;
     this.streak = 0;
-    this.timeLeft = GAME_CONFIG.roundDurationSec;
+    this.bestStreak = 0;
+    this.timeLeft = this.roundDurationSec;
     this.reloading = false;
     this.lastShotAt = 0;
+    this.respawnTimer = 0;
 
     this.players = new Map();
   }
 
-  startRound(roundSeconds = GAME_CONFIG.roundDurationSec) {
+  getLocalPlayerPayload() {
+    return {
+      id: this.playerId,
+      name: this.playerName,
+      color: this.playerColor,
+      isHost: this.isHost,
+      score: this.score,
+      hits: this.hits,
+      hp: this.hp
+    };
+  }
+
+  startRound(durationSec) {
+    if (durationSec) this.roundDurationSec = durationSec;
     this.phase = 'playing';
     this.hp = GAME_CONFIG.maxHp;
     this.ammo = GAME_CONFIG.maxAmmo;
     this.score = 0;
-    this.shots = 0;
     this.hits = 0;
+    this.shots = 0;
     this.streak = 0;
-    this.timeLeft = roundSeconds;
+    this.bestStreak = 0;
+    this.timeLeft = this.roundDurationSec;
     this.reloading = false;
     this.lastShotAt = 0;
+    this.respawnTimer = 0;
 
-    this.upsertRemotePlayer({
-      id: this.playerId,
-      name: this.playerName,
-      score: 0,
-      hits: 0,
-      hp: this.hp
-    });
+    for (const p of this.players.values()) {
+      p.score = 0;
+      p.hits = 0;
+      p.hp = GAME_CONFIG.maxHp;
+    }
+    this.upsertPlayer(this.getLocalPlayerPayload());
   }
 
   endRound() {
@@ -85,42 +108,52 @@ export class GameState {
     this.shots++;
   }
 
-  registerHit() {
+  registerHit(zone = 'torso', isMoving = false) {
     this.hits++;
     this.streak++;
-    const bonus = this.streak >= 3 ? 25 : 0;
-    this.score += GAME_CONFIG.hitScore + bonus;
-    this.upsertRemotePlayer({
-      id: this.playerId,
-      name: this.playerName,
-      score: this.score,
-      hits: this.hits,
-      hp: this.hp
-    });
-    return { bonus, score: this.score };
+    if (this.streak > this.bestStreak) this.bestStreak = this.streak;
+
+    let points =
+      zone === 'head'
+        ? GAME_CONFIG.scoreHead
+        : zone === 'low'
+        ? GAME_CONFIG.scoreLow
+        : GAME_CONFIG.scoreTorso;
+
+    let damage =
+      zone === 'head'
+        ? GAME_CONFIG.damageHead
+        : zone === 'low'
+        ? GAME_CONFIG.damageLow
+        : GAME_CONFIG.damageTorso;
+
+    if (isMoving) points += GAME_CONFIG.bonusMoving;
+    if (this.streak >= 3) points += 25;
+
+    this.score += points;
+    this.upsertPlayer(this.getLocalPlayerPayload());
+    return { points, damage, isCrit: zone === 'head', streak: this.streak };
   }
 
   registerMiss() {
     this.streak = 0;
   }
 
-  applyDamage(amount = GAME_CONFIG.hitDamage) {
-    if (this.phase !== 'playing') return { down: false, hp: this.hp };
+  applyDamage(amount = GAME_CONFIG.damageTorso) {
+    if (this.phase !== 'playing' || this.hp <= 0) return { down: false, hp: this.hp };
     this.hp = Math.max(0, this.hp - amount);
-    this.upsertRemotePlayer({
-      id: this.playerId,
-      name: this.playerName,
-      score: this.score,
-      hits: this.hits,
-      hp: this.hp
-    });
-    return { down: this.hp === 0, hp: this.hp };
+    const down = this.hp === 0;
+    if (down) this.respawnTimer = 2.6;
+    this.upsertPlayer(this.getLocalPlayerPayload());
+    return { down, hp: this.hp };
   }
 
   respawn() {
     this.hp = GAME_CONFIG.maxHp;
     this.ammo = GAME_CONFIG.maxAmmo;
     this.reloading = false;
+    this.respawnTimer = 0;
+    this.upsertPlayer(this.getLocalPlayerPayload());
   }
 
   completeReload() {
@@ -128,12 +161,14 @@ export class GameState {
     this.reloading = false;
   }
 
-  upsertRemotePlayer(player) {
+  upsertPlayer(player) {
     if (!player || !player.id) return;
     const prev = this.players.get(player.id) || {};
     this.players.set(player.id, {
       id: player.id,
       name: player.name || prev.name || 'Player',
+      color: player.color || prev.color || 'red',
+      isHost: typeof player.isHost === 'boolean' ? player.isHost : Boolean(prev.isHost),
       score: typeof player.score === 'number' ? player.score : prev.score || 0,
       hits: typeof player.hits === 'number' ? player.hits : prev.hits || 0,
       hp: typeof player.hp === 'number' ? player.hp : prev.hp ?? GAME_CONFIG.maxHp,
@@ -141,12 +176,20 @@ export class GameState {
     });
   }
 
-  getAccuracy() {
-    if (this.shots === 0) return 0;
-    return Math.round((this.hits / this.shots) * 100);
+  removePlayer(playerId) {
+    this.players.delete(playerId);
+  }
+
+  getPlayerList() {
+    return Array.from(this.players.values());
   }
 
   getLeaderboard() {
-    return Array.from(this.players.values()).sort((a, b) => b.score - a.score);
+    return this.getPlayerList().sort((a, b) => b.score - a.score);
+  }
+
+  getAccuracy() {
+    if (this.shots === 0) return 0;
+    return Math.round((this.hits / this.shots) * 100);
   }
 }

@@ -1,5 +1,8 @@
+import { SIGNAL_COLORS } from './detector.js';
+
 export class GameUI {
   constructor() {
+    this.app = document.getElementById('app');
     this.canvas = document.getElementById('game-canvas');
     this.ctx = this.canvas.getContext('2d');
     this.fxFlash = document.getElementById('fx-flash');
@@ -7,25 +10,46 @@ export class GameUI {
 
     this.screens = {
       menu: document.getElementById('screen-menu'),
+      lobby: document.getElementById('screen-lobby'),
+      badge: document.getElementById('screen-badge'),
       settings: document.getElementById('screen-settings'),
       end: document.getElementById('screen-end')
     };
 
+    // HUD
     this.elScore = document.getElementById('hud-score');
+    this.elHits = document.getElementById('hud-hits');
     this.elTimer = document.getElementById('hud-timer');
-    this.elRoom = document.getElementById('hud-room-code');
+    this.elRoomTag = document.getElementById('hud-room-tag');
     this.elHpVal = document.getElementById('hud-hp-val');
     this.elHpFill = document.getElementById('hp-fill');
     this.elAmmoVal = document.getElementById('hud-ammo-val');
-    this.elAmmoFill = document.getElementById('ammo-fill');
+    this.elAmmoPips = document.getElementById('ammo-pips');
+    this.elDetectorStrip = document.getElementById('detector-strip');
     this.elDetectorStatus = document.getElementById('detector-status');
     this.elCrosshair = document.getElementById('crosshair');
-    this.elCrosshairLabel = document.getElementById('crosshair-label');
+    this.elCrosshairTag = document.getElementById('crosshair-tag');
     this.elFireBtn = document.getElementById('fire-btn');
     this.elReloadBtn = document.getElementById('reload-btn');
     this.elToastArea = document.getElementById('toast-area');
+    this.elKillFeed = document.getElementById('kill-feed');
+    this.elRespawnOverlay = document.getElementById('respawn-overlay');
+    this.elRespawnSec = document.getElementById('respawn-sec');
 
-    // End screen
+    // Lobby
+    this.elLobbyCode = document.getElementById('lobby-code');
+    this.elLobbyStatus = document.getElementById('lobby-status');
+    this.elLobbyStatusText = document.getElementById('lobby-status-text');
+    this.elLobbyRoster = document.getElementById('lobby-roster');
+    this.elLobbyCount = document.getElementById('lobby-count');
+
+    // Badge
+    this.elBadgeCanvas = document.getElementById('badge-canvas');
+    this.elBadgeCode = document.getElementById('badge-code');
+    this.elBadgeName = document.getElementById('badge-name');
+
+    // End Screen
+    this.elWinnerBanner = document.getElementById('winner-banner');
     this.elEndScore = document.getElementById('end-score');
     this.elEndHits = document.getElementById('end-hits');
     this.elEndAcc = document.getElementById('end-acc');
@@ -35,7 +59,17 @@ export class GameUI {
     this.flashTimer = null;
     this.width = window.innerWidth;
     this.height = window.innerHeight;
+    this.initAmmoPips(12);
     this.resize();
+  }
+
+  initAmmoPips(count) {
+    this.elAmmoPips.innerHTML = '';
+    for (let i = 0; i < count; i++) {
+      const pip = document.createElement('span');
+      pip.className = 'ammo-pip';
+      this.elAmmoPips.appendChild(pip);
+    }
   }
 
   resize() {
@@ -57,45 +91,114 @@ export class GameUI {
     this.hud.classList.toggle('active', name === 'game');
   }
 
-  updateHud(state, maxHp, maxAmmo, detectorStatus) {
+  setLobbyStatus(text, kind = 'local') {
+    this.elLobbyStatusText.textContent = text;
+    this.elLobbyStatus.classList.toggle('local', kind !== 'online');
+  }
+
+  renderLobby(state) {
+    this.elLobbyCode.textContent = state.roomCode || '----';
+    const players = state.getPlayerList();
+    this.elLobbyCount.textContent = `${players.length} لاعب`;
+    this.elLobbyRoster.innerHTML = '';
+
+    for (const p of players) {
+      const colorHex = SIGNAL_COLORS[p.color]?.hex || '#ff2e54';
+      const colorLabel = SIGNAL_COLORS[p.color]?.label || p.color;
+
+      const row = document.createElement('div');
+      row.className = `roster-item${p.id === state.playerId ? ' me' : ''}`;
+
+      const swatch = document.createElement('span');
+      swatch.className = 'roster-swatch';
+      swatch.style.backgroundColor = colorHex;
+      swatch.style.color = colorHex;
+
+      const name = document.createElement('span');
+      name.textContent = `${p.name}${p.id === state.playerId ? ' (أنت)' : ''}`;
+
+      const tag = document.createElement('span');
+      tag.className = 'roster-tag';
+      tag.textContent = p.isHost ? `HOST • ${colorLabel}` : colorLabel;
+
+      row.append(swatch, name, tag);
+      this.elLobbyRoster.appendChild(row);
+    }
+  }
+
+  openChestBadge(state) {
+    const colorHex = SIGNAL_COLORS[state.playerColor]?.hex || '#ff2e54';
+    this.elBadgeCanvas.style.background = `radial-gradient(circle at center, ${colorHex} 0%, ${colorHex} 78%, #05070b 100%)`;
+    this.elBadgeCode.textContent = state.roomCode || 'SOLO';
+    this.elBadgeName.textContent = state.playerName;
+    this.showScreen('badge');
+  }
+
+  updateHud(state, maxHp, maxAmmo, detectorStatus, isAiActive) {
     this.elScore.textContent = String(state.score);
+    this.elHits.textContent = String(state.hits);
+
     const secs = Math.max(0, Math.ceil(state.timeLeft));
-    const mm = String(Math.floor(secs / 60)).padStart(1, '0');
+    const mm = Math.floor(secs / 60);
     const ss = String(secs % 60).padStart(2, '0');
     this.elTimer.textContent = `${mm}:${ss}`;
-    this.elRoom.textContent = state.roomCode || 'SOLO';
+    this.elRoomTag.textContent = state.roomCode ? `ROOM ${state.roomCode}` : 'LIVE CAM';
 
     const hpPct = Math.round((state.hp / maxHp) * 100);
-    this.elHpVal.textContent = `${state.hp}`;
+    this.elHpVal.textContent = String(state.hp);
     this.elHpFill.style.width = `${hpPct}%`;
     this.elHpFill.classList.toggle('low', hpPct <= 35);
 
-    const ammoPct = state.reloading ? 100 : Math.round((state.ammo / maxAmmo) * 100);
     this.elAmmoVal.textContent = state.reloading ? 'RELOAD' : `${state.ammo}/${maxAmmo}`;
-    this.elAmmoFill.style.width = `${ammoPct}%`;
-    this.elAmmoFill.classList.toggle('reloading', state.reloading);
+    const pips = this.elAmmoPips.children;
+    for (let i = 0; i < pips.length; i++) {
+      pips[i].classList.toggle('spent', !state.reloading && i >= state.ammo);
+      pips[i].classList.toggle('reloading', state.reloading);
+    }
 
     this.elReloadBtn.classList.toggle('pulse', !state.reloading && state.ammo === 0);
-    this.elFireBtn.disabled = state.reloading || state.phase !== 'playing';
+    this.elFireBtn.disabled = state.reloading || state.hp <= 0 || state.phase !== 'playing';
 
-    if (detectorStatus) {
-      this.elDetectorStatus.textContent = detectorStatus;
+    this.elDetectorStatus.textContent = detectorStatus;
+    this.elDetectorStrip.classList.toggle('ai', Boolean(isAiActive));
+
+    const isDown = state.hp <= 0 && state.phase === 'playing';
+    this.elRespawnOverlay.classList.toggle('hidden', !isDown);
+    if (isDown) {
+      this.elRespawnSec.textContent = `إعادة النشر خلال ${Math.max(0, state.respawnTimer).toFixed(1)} ث`;
     }
   }
 
-  setTargetLock(lockedTarget) {
-    const isLocked = Boolean(lockedTarget);
-    this.elCrosshair.classList.toggle('locked', isLocked);
-    this.elFireBtn.classList.toggle('locked', isLocked);
-    this.elCrosshairLabel.classList.toggle('visible', isLocked);
-    if (isLocked) {
-      this.elCrosshairLabel.textContent = `${lockedTarget.label} LOCKED`;
+  setTargetLock(lockInfo) {
+    this.elCrosshair.classList.remove('locked-enemy', 'locked-bystander');
+    this.elFireBtn.classList.remove('locked-enemy');
+    this.elCrosshairTag.classList.remove('visible', 'bystander');
+
+    if (!lockInfo) return;
+
+    const { target, zone } = lockInfo;
+    if (target.isRoomPlayer) {
+      this.elCrosshair.classList.add('locked-enemy');
+      this.elFireBtn.classList.add('locked-enemy');
+      this.elCrosshairTag.classList.add('visible');
+      const zoneTag = zone === 'head' ? 'HEAD' : zone === 'low' ? 'LOW' : 'TORSO';
+      const moveTag = target.moving ? ' • MOVING' : '';
+      this.elCrosshairTag.textContent = `${target.label} [${zoneTag}${moveTag}]`;
+    } else {
+      this.elCrosshair.classList.add('locked-bystander');
+      this.elCrosshairTag.classList.add('visible', 'bystander');
+      this.elCrosshairTag.textContent = 'غير مسجل بالغرفة';
     }
   }
 
-  triggerRecoil() {
+  triggerRecoil(shake = false) {
     this.elCrosshair.classList.add('recoil');
     setTimeout(() => this.elCrosshair.classList.remove('recoil'), 90);
+    if (shake) {
+      this.app.classList.remove('shake');
+      void this.app.offsetWidth;
+      this.app.classList.add('shake');
+    }
   }
 
   flash(kind) {
@@ -114,21 +217,34 @@ export class GameUI {
     while (this.elToastArea.children.length > 3) {
       this.elToastArea.removeChild(this.elToastArea.firstChild);
     }
-    setTimeout(() => node.remove(), 1250);
+    setTimeout(() => node.remove(), 1200);
   }
 
-  spawnLaserBeam(hitTarget) {
+  addKillFeed(text) {
+    const item = document.createElement('div');
+    item.className = 'feed-item';
+    item.textContent = text;
+    this.elKillFeed.prepend(item);
+    while (this.elKillFeed.children.length > 3) {
+      this.elKillFeed.removeChild(this.elKillFeed.lastChild);
+    }
+    setTimeout(() => item.remove(), 2800);
+  }
+
+  spawnLaserBeam(hitTarget, isCrit = false) {
     const tx = hitTarget ? hitTarget.center.x * this.width : this.width / 2;
-    const ty = hitTarget ? hitTarget.center.y * this.height : this.height / 2;
+    const ty = hitTarget ? this.height / 2 : this.height / 2;
+    const color = isCrit ? '#ffbe0b' : hitTarget ? '#ff2e54' : '#00e5ff';
+
     this.effects.push({
       type: 'laser',
       x1: this.width / 2,
-      y1: this.height * 0.92,
+      y1: this.height * 0.9,
       x2: tx,
       y2: ty,
       life: 0.16,
       maxLife: 0.16,
-      color: hitTarget ? '#ff3b5c' : '#00e5ff'
+      color
     });
 
     if (hitTarget) {
@@ -136,140 +252,144 @@ export class GameUI {
         type: 'hitburst',
         x: tx,
         y: ty,
-        life: 0.32,
-        maxLife: 0.32
+        life: 0.3,
+        maxLife: 0.3,
+        color
       });
+      for (let i = 0; i < 8; i++) {
+        const angle = (Math.PI * 2 * i) / 8 + Math.random() * 0.4;
+        const speed = 110 + Math.random() * 140;
+        this.effects.push({
+          type: 'spark',
+          x: tx,
+          y: ty,
+          vx: Math.cos(angle) * speed,
+          vy: Math.sin(angle) * speed,
+          life: 0.28,
+          maxLife: 0.28,
+          color
+        });
+      }
     }
   }
 
   renderEndScreen(state) {
+    const board = state.getLeaderboard();
+    const winner = board[0];
+    this.elWinnerBanner.textContent = winner
+      ? `الفائز: ${winner.name} (${winner.score} نقطة)`
+      : 'انتهت الجولة';
+
     this.elEndScore.textContent = String(state.score);
     this.elEndHits.textContent = String(state.hits);
     this.elEndAcc.textContent = `${state.getAccuracy()}%`;
 
-    const board = state.getLeaderboard();
     this.elLeaderboard.innerHTML = '';
-
-    board.forEach((player, idx) => {
+    board.forEach((p, idx) => {
       const row = document.createElement('div');
-      row.className = `lb-row${player.id === state.playerId ? ' me' : ''}`;
+      row.className = `lb-row${p.id === state.playerId ? ' me' : ''}`;
 
       const rank = document.createElement('span');
       rank.className = 'lb-rank';
       rank.textContent = `#${idx + 1}`;
 
+      const dot = document.createElement('span');
+      dot.className = 'roster-swatch';
+      const hex = SIGNAL_COLORS[p.color]?.hex || '#ff2e54';
+      dot.style.backgroundColor = hex;
+      dot.style.color = hex;
+
       const name = document.createElement('span');
-      name.textContent = player.name + (player.id === state.playerId ? ' (أنت)' : '');
+      name.textContent = p.name + (p.id === state.playerId ? ' (أنت)' : '');
 
       const score = document.createElement('span');
       score.className = 'lb-score';
-      score.textContent = `${player.score} PTS`;
+      score.textContent = `${p.score}`;
 
-      row.append(rank, name, score);
+      row.append(rank, dot, name, score);
       this.elLeaderboard.appendChild(row);
     });
 
     this.showScreen('end');
   }
 
-  renderCanvas(dt, targets, lockedTarget, hasLiveCamera) {
+  renderCanvas(dt, targets, lockInfo, hasLiveCamera) {
     const ctx = this.ctx;
     const w = this.width;
     const h = this.height;
-
     ctx.clearRect(0, 0, w, h);
 
-    // Subtle simulated arena backdrop when no live camera stream is active
+    // Minimal clean dark backdrop when camera isn't live (no distracting grid clutter)
     if (!hasLiveCamera) {
-      const grad = ctx.createRadialGradient(w * 0.5, h * 0.45, 20, w * 0.5, h * 0.5, Math.max(w, h) * 0.72);
-      grad.addColorStop(0, '#102030');
-      grad.addColorStop(1, '#060a0f');
+      const grad = ctx.createRadialGradient(w * 0.5, h * 0.45, 10, w * 0.5, h * 0.5, Math.max(w, h) * 0.72);
+      grad.addColorStop(0, '#0f1b2b');
+      grad.addColorStop(1, '#04060a');
       ctx.fillStyle = grad;
       ctx.fillRect(0, 0, w, h);
 
-      ctx.strokeStyle = 'rgba(0, 229, 255, 0.08)';
-      ctx.lineWidth = 1;
-      const step = 44;
-      for (let x = (w % step) / 2; x < w; x += step) {
-        ctx.beginPath();
-        ctx.moveTo(x, 0);
-        ctx.lineTo(x, h);
-        ctx.stroke();
-      }
-      for (let y = (h % step) / 2; y < h; y += step) {
-        ctx.beginPath();
-        ctx.moveTo(0, y);
-        ctx.lineTo(w, y);
-        ctx.stroke();
-      }
+      ctx.fillStyle = 'rgba(242, 246, 250, 0.35)';
+      ctx.font = '700 13px Cairo, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('افتح الكاميرا على الجوال لكشف الأشخاص والألوان الحقيقية', w / 2, h * 0.36);
     }
 
-    // Draw detected / training targets
+    const lockedId = lockInfo ? lockInfo.target.id : null;
+
+    // Draw detected persons / targets with tactical brackets
     for (const target of targets) {
-      const isLocked = lockedTarget && lockedTarget.id === target.id;
       const bx = target.box.x * w;
       const by = target.box.y * h;
       const bw = target.box.w * w;
       const bh = target.box.h * h;
-      const cx = target.center.x * w;
-      const cy = target.center.y * h;
+      const isLocked = target.id === lockedId;
+      const color = target.isRoomPlayer ? target.hex || '#ff2e54' : '#7c8a9b';
 
       if (target.kind === 'training') {
-        const radius = Math.min(bw, bh) * 0.46;
-        const pulse = 1 + Math.sin(target.pulse || 0) * 0.05;
-
         ctx.save();
-        ctx.translate(cx, cy);
-        ctx.scale(pulse, pulse);
-
-        ctx.beginPath();
-        ctx.arc(0, 0, radius, 0, Math.PI * 2);
-        ctx.fillStyle = isLocked ? 'rgba(255, 59, 92, 0.34)' : 'rgba(0, 229, 255, 0.16)';
-        ctx.fill();
-        ctx.lineWidth = 3;
-        ctx.strokeStyle = isLocked ? '#ff3b5c' : '#00e5ff';
-        ctx.stroke();
-
-        ctx.beginPath();
-        ctx.arc(0, 0, radius * 0.56, 0, Math.PI * 2);
-        ctx.strokeStyle = isLocked ? '#ffffff' : 'rgba(255, 255, 255, 0.72)';
-        ctx.lineWidth = 2;
-        ctx.stroke();
-
-        ctx.beginPath();
-        ctx.arc(0, 0, radius * 0.2, 0, Math.PI * 2);
-        ctx.fillStyle = isLocked ? '#ff3b5c' : '#ffb300';
-        ctx.fill();
-
+        ctx.fillStyle = isLocked ? 'rgba(255,46,84,0.28)' : 'rgba(0,229,255,0.12)';
+        ctx.fillRect(bx, by, bw, bh);
         ctx.restore();
       }
 
-      // Corner lock brackets for all target types
-      const color = isLocked ? '#ff3b5c' : 'rgba(0, 229, 255, 0.8)';
-      const corner = Math.min(18, bw * 0.25, bh * 0.25);
-      ctx.strokeStyle = color;
-      ctx.lineWidth = isLocked ? 3 : 2;
+      // Corner lock brackets around person's real silhouette
+      const cLen = Math.min(22, bw * 0.24, bh * 0.18);
+      ctx.strokeStyle = isLocked ? '#ffffff' : color;
+      ctx.lineWidth = isLocked ? 3.2 : 2;
       ctx.beginPath();
-      // TL
-      ctx.moveTo(bx, by + corner);
-      ctx.lineTo(bx, by);
-      ctx.lineTo(bx + corner, by);
-      // TR
-      ctx.moveTo(bx + bw - corner, by);
-      ctx.lineTo(bx + bw, by);
-      ctx.lineTo(bx + bw, by + corner);
-      // BL
-      ctx.moveTo(bx, by + bh - corner);
-      ctx.lineTo(bx, by + bh);
-      ctx.lineTo(bx + corner, by + bh);
-      // BR
-      ctx.moveTo(bx + bw - corner, by + bh);
-      ctx.lineTo(bx + bw, by + bh);
-      ctx.lineTo(bx + bw, by + bh - corner);
+      ctx.moveTo(bx, by + cLen); ctx.lineTo(bx, by); ctx.lineTo(bx + cLen, by);
+      ctx.moveTo(bx + bw - cLen, by); ctx.lineTo(bx + bw, by); ctx.lineTo(bx + bw, by + cLen);
+      ctx.moveTo(bx, by + bh - cLen); ctx.lineTo(bx, by + bh); ctx.lineTo(bx + cLen, by + bh);
+      ctx.moveTo(bx + bw - cLen, by + bh); ctx.lineTo(bx + bw, by + bh); ctx.lineTo(bx + bw, by + bh - cLen);
       ctx.stroke();
+
+      // Subtle torso color-sampling zone for real person detections
+      if (target.kind === 'person' || target.kind === 'motion') {
+        ctx.save();
+        ctx.setLineDash([4, 4]);
+        ctx.strokeStyle = isLocked ? color : 'rgba(255,255,255,0.28)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(bx + bw * 0.24, by + bh * 0.24, bw * 0.52, bh * 0.44);
+        ctx.restore();
+      }
+
+      // Name / Room-status tag above person box
+      ctx.save();
+      const tag = target.moving && target.isRoomPlayer ? `${target.label} • MOVING` : target.label;
+      ctx.font = '700 12px "Chakra Petch", Cairo, sans-serif';
+      const tw = ctx.measureText(tag).width + 14;
+      const tx = Math.max(8, Math.min(w - tw - 8, bx + bw / 2 - tw / 2));
+      const ty = Math.max(24, by - 22);
+      ctx.fillStyle = 'rgba(6, 10, 16, 0.84)';
+      ctx.fillRect(tx, ty, tw, 18);
+      ctx.fillStyle = color;
+      ctx.fillRect(tx, ty, 3, 18);
+      ctx.fillStyle = target.isRoomPlayer ? '#fff' : '#b7c2d0';
+      ctx.textAlign = 'left';
+      ctx.fillText(tag, tx + 8, ty + 13);
+      ctx.restore();
     }
 
-    // Active FX (lasers + hit bursts)
+    // Active Laser & Hit FX
     for (let i = this.effects.length - 1; i >= 0; i--) {
       const fx = this.effects[i];
       fx.life -= dt;
@@ -283,7 +403,7 @@ export class GameUI {
         ctx.save();
         ctx.globalAlpha = alpha;
         ctx.strokeStyle = fx.color;
-        ctx.lineWidth = 8 * alpha + 2;
+        ctx.lineWidth = 9 * alpha + 2;
         ctx.lineCap = 'round';
         ctx.beginPath();
         ctx.moveTo(fx.x1, fx.y1);
@@ -291,35 +411,32 @@ export class GameUI {
         ctx.stroke();
 
         ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = 2.2 * alpha + 1;
+        ctx.lineWidth = 2.5 * alpha + 0.8;
         ctx.beginPath();
         ctx.moveTo(fx.x1, fx.y1);
         ctx.lineTo(fx.x2, fx.y2);
         ctx.stroke();
         ctx.restore();
       } else if (fx.type === 'hitburst') {
-        const radius = 14 + (1 - alpha) * 44;
+        const d = 10 + (1 - alpha) * 18;
         ctx.save();
         ctx.globalAlpha = alpha;
-        ctx.strokeStyle = '#ff3b5c';
+        ctx.strokeStyle = fx.color;
         ctx.lineWidth = 3;
         ctx.beginPath();
-        ctx.arc(fx.x, fx.y, radius, 0, Math.PI * 2);
+        ctx.moveTo(fx.x - d, fx.y - d); ctx.lineTo(fx.x - d * 0.4, fx.y - d * 0.4);
+        ctx.moveTo(fx.x + d, fx.y - d); ctx.lineTo(fx.x + d * 0.4, fx.y - d * 0.4);
+        ctx.moveTo(fx.x - d, fx.y + d); ctx.lineTo(fx.x - d * 0.4, fx.y + d * 0.4);
+        ctx.moveTo(fx.x + d, fx.y + d); ctx.lineTo(fx.x + d * 0.4, fx.y + d * 0.4);
         ctx.stroke();
-
-        ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = 2.5;
-        const d = 10 + (1 - alpha) * 14;
-        ctx.beginPath();
-        ctx.moveTo(fx.x - d, fx.y - d);
-        ctx.lineTo(fx.x - d * 0.45, fx.y - d * 0.45);
-        ctx.moveTo(fx.x + d, fx.y - d);
-        ctx.lineTo(fx.x + d * 0.45, fx.y - d * 0.45);
-        ctx.moveTo(fx.x - d, fx.y + d);
-        ctx.lineTo(fx.x - d * 0.45, fx.y + d * 0.45);
-        ctx.moveTo(fx.x + d, fx.y + d);
-        ctx.lineTo(fx.x + d * 0.45, fx.y + d * 0.45);
-        ctx.stroke();
+        ctx.restore();
+      } else if (fx.type === 'spark') {
+        fx.x += fx.vx * dt;
+        fx.y += fx.vy * dt;
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = fx.color;
+        ctx.fillRect(fx.x - 2, fx.y - 2, 4, 4);
         ctx.restore();
       }
     }
